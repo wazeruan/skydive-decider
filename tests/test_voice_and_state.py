@@ -267,6 +267,14 @@ def test_parse_direct_os_actions_and_handoff() -> None:
 
 def test_url_validation_and_app_aliases() -> None:
     assert resolve_app_name("chrome") == "Google Chrome"
+    assert resolve_app_name("Chrome browser") == "Google Chrome"
+    assert resolve_app_name("Spotify application") == "Spotify"
+    acts_cb, _ = parse_direct_os_actions("Open Chrome browser")
+    assert acts_cb == [DirectAction("open_app", "Google Chrome")]
+    acts_sp, _ = parse_direct_os_actions("Open Spotify application")
+    assert acts_sp == [DirectAction("open_app", "Spotify")]
+    acts_yt, _ = parse_direct_os_actions("Open YouTube website")
+    assert acts_yt == [DirectAction("open_url", "https://www.youtube.com")]
     assert validate_http_url("youtube.com") == "https://youtube.com"
     with pytest.raises(ValueError):
         validate_http_url("file:///etc/passwd")

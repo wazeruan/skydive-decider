@@ -123,13 +123,13 @@ def _cmd_probe_capture(args: argparse.Namespace) -> int:
 def _print_voice_cmd(cmd: VoiceCommand) -> None:
     ms_str = f" ({cmd.voice_ms:.0f}ms)" if cmd.voice_ms > 0 else ""
     acts_str = (
-        " actions=[" + ", ".join(f"{a.kind}({a.arg})" for a in cmd.direct_actions) + "]"
+        " actions=" + rich_escape("[" + ", ".join(f"{a.kind}({a.arg})" for a in cmd.direct_actions) + "]")
         if cmd.direct_actions
         else ""
     )
     console.print(
         f"[magenta][VOICE {cmd.intent}]{ms_str}[/magenta] "
-        f"heard='{cmd.transcript}'{acts_str} -> goal='{cmd.goal}'"
+        f"heard='{rich_escape(cmd.transcript)}'{acts_str} -> goal='{rich_escape(cmd.goal)}'"
     )
 
 

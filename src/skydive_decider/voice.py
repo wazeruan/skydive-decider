@@ -26,7 +26,7 @@ from urllib.parse import quote_plus
 import httpx
 
 from skydive_decider.capture import project_root
-from skydive_decider.executor import APP_ALIASES
+from skydive_decider.executor import APP_ALIASES, resolve_app_name
 from skydive_decider.state import DirectAction, LiveControlState
 
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -154,12 +154,18 @@ def _parse_single_clause(clause: str) -> DirectAction | None:
         low,
     )
     if m_open:
-        target = m_open.group(1).strip().strip(".,!?")
+        target_raw = m_open.group(1).strip().strip(".,!?")
+        target = re.sub(
+            r"\s+(?:app|application|browser|program|client|window|website|web\s+site|site|homepage|page)$",
+            "",
+            target_raw,
+            flags=re.IGNORECASE,
+        ).strip()
         if target in KNOWN_SITES:
             return DirectAction("open_url", KNOWN_SITES[target])
         if target in APP_ALIASES:
             return DirectAction("open_app", APP_ALIASES[target])
-        dm = _DOMAIN_RE.search(target)
+        dm = _DOMAIN_RE.search(target_raw)
         if dm:
             return DirectAction("open_url", f"https://{dm.group(1)}")
         # Generic "open <AppName>" (short 1-2 word app name, not "open the first video")
@@ -168,7 +174,13 @@ def _parse_single_clause(clause: str) -> DirectAction | None:
             w in {"first", "second", "third", "video", "link", "button", "tab", "file", "menu", "page"}
             for w in words
         ):
-            return DirectAction("open_app", c.split(None, 1)[-1].strip())
+            orig_target = re.sub(
+                r"^(?:open|launch|start|switch to|go to|visit|navigate to)\s+(?:the\s+)?",
+                "",
+                c,
+                flags=re.IGNORECASE,
+            ).strip()
+            return DirectAction("open_app", resolve_app_name(orig_target))
 
     return None
 

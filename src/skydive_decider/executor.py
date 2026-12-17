@@ -98,9 +98,17 @@ class ExecutionResult:
     preempted: bool = False
 
 
+_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application|browser|program|client|window)$", re.IGNORECASE)
+
+
 def resolve_app_name(name: str) -> str:
-    clean = " ".join(name.strip().split())
-    return APP_ALIASES.get(clean.lower(), clean)
+    clean = " ".join(name.strip().strip(".,!?").split())
+    stripped = _APP_SUFFIX_RE.sub("", clean).strip()
+    if stripped.lower() in APP_ALIASES:
+        return APP_ALIASES[stripped.lower()]
+    if clean.lower() in APP_ALIASES:
+        return APP_ALIASES[clean.lower()]
+    return stripped or clean
 
 
 def validate_http_url(url: str) -> str:
