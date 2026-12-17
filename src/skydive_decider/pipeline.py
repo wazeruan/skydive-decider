@@ -1,4 +1,4 @@
-"""Real-time Skydive-style decision pipeline: 30 FPS capture -> mailbox -> Decider -> action."""
+"""Real-time Skydive-style decision pipeline: Voice + 30 FPS capture -> mailbox -> Decider -> action."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from skydive_decider.decider import DeciderProtocol, DecisionResult
 from skydive_decider.executor import ActionExecutor, ExecutionResult
 from skydive_decider.mailbox import LatestFrameMailbox
 from skydive_decider.overlay import UIElement, annotate_frame_jpeg, build_grid_elements
+from skydive_decider.state import LiveControlState
 
 
 class ProducerProtocol(Protocol):
@@ -42,6 +43,8 @@ class TickMetrics:
     mode_used: str
     element_count: int
     top3: list[tuple[str, float]]
+    goal_version: int = 1
+    fenced: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +55,7 @@ class PipelineSummary:
     capture_fps: float
     frames_received: int
     frames_dropped: int
+    fenced_ticks: int
     avg_frame_age_ms: float
     avg_overlay_ms: float
     avg_api_ms: float
@@ -63,12 +67,13 @@ class PipelineSummary:
 
 
 class RealTimeDecisionPipeline:
-    """Connects a live capture producer, size-1 overwrite mailbox, and decision model."""
+    """Connects live capture, size-1 overwrite mailbox, LiveControlState, and decision model."""
 
     def __init__(
         self,
         *,
-        goal: str,
+        goal: str = "",
+        control_state: LiveControlState | None = None,
         producer: ProducerProtocol,
         mailbox: LatestFrameMailbox,
         decider: DeciderProtocol,
@@ -78,11 +83,14 @@ class RealTimeDecisionPipeline:
         grid_cols: int = 8,
         min_confidence: float = 0.25,
         done_threshold: float = 0.85,
+        stop_on_done: bool = True,
         save_frames_dir: Path | None = None,
         log_jsonl_path: Path | None = None,
         on_tick: Callable[[TickMetrics], None] | None = None,
     ) -> None:
-        self.goal = goal
+        self.control_state = control_state or LiveControlState(initial_goal=goal)
+        if goal and not self.control_state.snapshot().goal:
+            self.control_state.set_goal(goal)
         self.producer = producer
         self.mailbox = mailbox
         self.decider = decider
@@ -92,11 +100,18 @@ class RealTimeDecisionPipeline:
         self.grid_cols = grid_cols
         self.min_confidence = min_confidence
         self.done_threshold = done_threshold
+        self.stop_on_done = stop_on_done
         self.save_frames_dir = save_frames_dir
         self.log_jsonl_path = log_jsonl_path
         self.on_tick = on_tick
 
-    def run(self, *, max_ticks: int = 10, frame_timeout_s: float = 5.0) -> PipelineSummary:
+    def run(
+        self,
+        *,
+        max_ticks: int = 10,
+        frame_timeout_s: float = 5.0,
+        idle_timeout_s: float = 60.0,
+    ) -> PipelineSummary:
         if self.save_frames_dir is not None:
             self.save_frames_dir.mkdir(parents=True, exist_ok=True)
         if self.log_jsonl_path is not None:
@@ -104,6 +119,7 @@ class RealTimeDecisionPipeline:
 
         ax_tracker = AXDiffTracker()
         recent_actions: list[str] = []
+        last_seen_version = -1
         metrics: list[TickMetrics] = []
         stop_reason = "max_ticks_reached"
 
@@ -111,11 +127,34 @@ class RealTimeDecisionPipeline:
         try:
             self.producer.start()
             t_run_start = time.perf_counter()
-            for tick in range(1, max_ticks + 1):
+            tick = 0
+            while tick < max_ticks:
+                snap = self.control_state.snapshot()
+                if snap.stopped:
+                    stop_reason = "voice_stopped"
+                    break
+
+                if snap.paused or not snap.goal:
+                    snap = self.control_state.wait_until_active(timeout=idle_timeout_s)
+                    if snap.stopped:
+                        stop_reason = "voice_stopped"
+                        break
+                    if snap.paused or not snap.goal:
+                        stop_reason = "idle_timeout"
+                        break
+
                 preempt = self.executor.check_preempted()
                 if preempt:
                     stop_reason = f"preempted: {preempt}"
                     break
+
+                # Reset action history when the user speaks a brand-new goal
+                if snap.goal_version != last_seen_version:
+                    recent_actions.clear()
+                    last_seen_version = snap.goal_version
+
+                active_goal = snap.goal
+                goal_version = snap.goal_version
 
                 t_tick_start = time.perf_counter()
                 frame = self.mailbox.take(timeout=frame_timeout_s)
@@ -123,6 +162,7 @@ class RealTimeDecisionPipeline:
                     stop_reason = "frame_timeout"
                     break
 
+                tick += 1
                 frame_age_ms = frame.age_ms
                 disp_w = frame.display_width or frame.width
                 disp_h = frame.display_height or frame.height
@@ -151,7 +191,11 @@ class RealTimeDecisionPipeline:
                     is_grid = True
                     mode_used = "grid"
 
-                ax_diff = ax_tracker.update(elements) if mode_used == "ax" else f"grid {self.grid_rows}x{self.grid_cols}"
+                ax_diff = (
+                    ax_tracker.update(elements)
+                    if mode_used == "ax"
+                    else f"grid {self.grid_rows}x{self.grid_cols}"
+                )
                 ax_ms = (time.perf_counter() - t_ax0) * 1000.0
 
                 # 2. Annotate frame with Set-of-Mark badges or grid cells
@@ -172,7 +216,7 @@ class RealTimeDecisionPipeline:
 
                 # 3. Single-forward-pass decision query
                 decision: DecisionResult = self.decider.decide(
-                    goal=self.goal,
+                    goal=active_goal,
                     jpeg_bytes=annotated_jpeg,
                     elements=elements,
                     app_name=app_name,
@@ -180,9 +224,17 @@ class RealTimeDecisionPipeline:
                     recent_actions=recent_actions,
                 )
 
-                # 4. Execute (dry-run by default)
+                # 4. Goal-generation fence: drop stale action if user spoke/stopped mid-flight
                 t_ex0 = time.perf_counter()
-                exec_res = self._dispatch(decision, elements)
+                fenced = self.control_state.is_stale(goal_version)
+                if fenced:
+                    exec_res = ExecutionResult(
+                        False,
+                        "fenced",
+                        f"Fenced stale action {decision.action} (goal v{goal_version} superseded)",
+                    )
+                else:
+                    exec_res = self._dispatch(decision, elements)
                 exec_ms = (time.perf_counter() - t_ex0) * 1000.0
 
                 total_ms = (time.perf_counter() - t_tick_start) * 1000.0
@@ -208,9 +260,12 @@ class RealTimeDecisionPipeline:
                     mode_used=mode_used,
                     element_count=len(elements),
                     top3=decision.top_k(3),
+                    goal_version=goal_version,
+                    fenced=fenced,
                 )
                 metrics.append(tm)
-                recent_actions.append(f"{decision.action}({decision.confidence:.2f})")
+                if not fenced:
+                    recent_actions.append(f"{decision.action}({decision.confidence:.2f})")
 
                 if self.log_jsonl_path is not None:
                     with self.log_jsonl_path.open("a", encoding="utf-8") as fh:
@@ -222,9 +277,18 @@ class RealTimeDecisionPipeline:
                 if exec_res.preempted:
                     stop_reason = exec_res.detail
                     break
+                if fenced:
+                    if self.control_state.snapshot().stopped:
+                        stop_reason = "voice_stopped"
+                        break
+                    continue
                 if decision.action == "done" or decision.done_prob >= self.done_threshold:
-                    stop_reason = f"goal_complete (action={decision.action}, p_done={decision.done_prob:.2f})"
-                    break
+                    if self.stop_on_done:
+                        stop_reason = (
+                            f"goal_complete (action={decision.action}, p_done={decision.done_prob:.2f})"
+                        )
+                        break
+                    self.control_state.pause_if_version(goal_version, transcript="goal_complete")
         finally:
             self.producer.stop()
             self.mailbox.close()
@@ -247,6 +311,7 @@ class RealTimeDecisionPipeline:
             capture_fps=mb_final.capture_fps,
             frames_received=mb_final.received,
             frames_dropped=mb_final.dropped,
+            fenced_ticks=sum(1 for m in metrics if m.fenced),
             avg_frame_age_ms=statistics.mean(m.frame_age_ms for m in metrics) if metrics else 0.0,
             avg_overlay_ms=statistics.mean(m.overlay_ms for m in metrics) if metrics else 0.0,
             avg_api_ms=statistics.mean(api_vals) if api_vals else 0.0,
