@@ -8,7 +8,13 @@ import pytest
 from PIL import Image
 
 from skydive_decider.ax_tree import AXDiffTracker
-from skydive_decider.overlay import UIElement, annotate_frame_jpeg, build_grid_elements
+from skydive_decider.decider import extract_typeable_candidates
+from skydive_decider.overlay import (
+    UIElement,
+    annotate_frame_jpeg,
+    build_grid_elements,
+    build_zoom_crop_and_grid,
+)
 
 
 def _blank_jpeg(w: int = 640, h: int = 360) -> bytes:
@@ -53,3 +59,28 @@ def test_ax_diff_tracker() -> None:
     e2 = [UIElement(id="e00", label="Submit", role="Button", x=300, y=300, w=80, h=30)]
     d2 = tracker.update(e2)
     assert "+1 appeared" in d2 and "-1 disappeared" in d2
+
+
+def test_build_zoom_crop_and_grid_maps_back_to_display_coords() -> None:
+    raw = _blank_jpeg(960, 540)
+    coarse = build_grid_elements(960, 540, rows=6, cols=8)[14]  # g1_6
+    zoom_jpeg, fine = build_zoom_crop_and_grid(raw, coarse, 960, 540, rows=4, cols=4)
+    assert len(fine) == 16
+    assert fine[0].id == "z0_0"
+    assert fine[-1].id == "z3_3"
+    with Image.open(io.BytesIO(zoom_jpeg)) as im:
+        assert im.width == 640
+        assert im.format == "JPEG"
+    # Fine cell centers must lie inside the padded coarse bounding box
+    for f in fine:
+        assert coarse.x - coarse.w * 0.26 <= f.center_x <= coarse.x + coarse.w * 1.26
+        assert coarse.y - coarse.h * 0.26 <= f.center_y <= coarse.y + coarse.h * 1.26
+
+
+def test_extract_typeable_candidates() -> None:
+    c1 = extract_typeable_candidates("Open Chrome and go to YouTube")
+    assert "Google Chrome" in c1
+    assert "youtube.com" in c1
+    c2 = extract_typeable_candidates("Search reinforcement learning on YouTube")
+    assert "reinforcement learning" in c2
+    assert "youtube.com" in c2

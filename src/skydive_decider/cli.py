@@ -193,9 +193,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     control_state = LiveControlState()
     if args.goal:
-        init_acts, follow_up = parse_direct_os_actions(args.goal)
-        if init_acts:
-            control_state.enqueue_actions(init_acts, follow_up_goal=follow_up, transcript=args.goal)
+        if args.allow_os_shortcuts:
+            init_acts, follow_up = parse_direct_os_actions(args.goal)
+            if init_acts:
+                control_state.enqueue_actions(init_acts, follow_up_goal=follow_up, transcript=args.goal)
+            else:
+                control_state.set_goal(args.goal, transcript=args.goal)
         else:
             control_state.set_goal(args.goal, transcript=args.goal)
     speaker = NonBlockingSpeaker(enabled=args.speak)
@@ -220,6 +223,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             control_state=control_state,
             voice_client=voice_client,
             speaker=speaker,
+            allow_os_shortcuts=args.allow_os_shortcuts,
             on_command=_print_voice_cmd,
             on_error=lambda err: console.print(f"[red]{err}[/red]"),
         )
@@ -242,6 +246,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         mode=args.mode,
         grid_rows=args.grid_rows,
         grid_cols=args.grid_cols,
+        two_stage_zoom=not args.no_zoom,
+        min_confidence=args.min_confidence,
         stop_on_done=not args.continuous,
         save_frames_dir=Path(args.save_frames) if args.save_frames else None,
         log_jsonl_path=Path(args.log_jsonl) if args.log_jsonl else None,
@@ -358,6 +364,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--width", type=int, default=1024, help="Max encoded frame width")
     p_run.add_argument("--grid-rows", type=int, default=6)
     p_run.add_argument("--grid-cols", type=int, default=8)
+    p_run.add_argument("--no-zoom", action="store_true", help="Disable 2-stage coarse-to-fine zoom in grid mode")
+    p_run.add_argument("--min-confidence", type=float, default=0.15, help="Minimum decision confidence to act")
+    p_run.add_argument(
+        "--allow-os-shortcuts",
+        action="store_true",
+        help="Allow direct `open -a` / `open url` shortcuts instead of pure visual cursor/keyboard control",
+    )
     p_run.add_argument("--max-ticks", type=int, default=8)
     p_run.add_argument("--model", default=None, help=f"OpenRouter decision model (default: {DEFAULT_MODEL})")
     p_run.add_argument("--execute", action="store_true", help="Inject real macOS mouse/scroll events")

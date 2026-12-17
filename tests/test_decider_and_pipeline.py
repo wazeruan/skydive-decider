@@ -147,10 +147,12 @@ def test_end_to_end_pipeline_with_synthetic_30fps_and_mock_decider(tmp_path: Pat
     assert summary.ticks_completed == 5
     assert summary.frames_received >= 5
     assert summary.effective_fps > 3.0
-    assert len(list(frames_dir.glob("*.jpg"))) == 5
+    assert len(list(frames_dir.glob("tick_*_seq_*.jpg"))) == 5
+    assert len(list(frames_dir.glob("tick_*_zoom_*.jpg"))) == 5
     lines = log_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 5
     first = json.loads(lines[0])
     assert first["mode_used"] == "grid"
     assert first["element_count"] == 24
     assert first["completion_tokens"] == 0
+    assert "->" in first["action"]

@@ -70,6 +70,101 @@ def build_grid_elements(
     return elements
 
 
+def build_zoom_crop_and_grid(
+    jpeg_bytes: bytes,
+    region: UIElement,
+    display_width: int,
+    display_height: int,
+    *,
+    rows: int = 4,
+    cols: int = 4,
+    pad_fraction: float = 0.25,
+    jpeg_quality: int = 82,
+) -> tuple[bytes, list[UIElement]]:
+    """Crop & upscale around a coarse cell and draw a fine R x C sub-grid.
+
+    Returns `(zoomed_annotated_jpeg, fine_elements)` where each fine UIElement's
+    `(x, y, w, h)` is already mapped back into full display coordinates so clicking
+    `elem.center_x, elem.center_y` hits the exact screen pixel.
+    """
+    pad_x = region.w * pad_fraction
+    pad_y = region.h * pad_fraction
+    rx0 = max(0.0, region.x - pad_x)
+    ry0 = max(0.0, region.y - pad_y)
+    rx1 = min(float(display_width), region.x + region.w + pad_x)
+    ry1 = min(float(display_height), region.y + region.h + pad_y)
+    rw = max(16.0, rx1 - rx0)
+    rh = max(16.0, ry1 - ry0)
+
+    cell_w = rw / cols
+    cell_h = rh / rows
+    fine_elements: list[UIElement] = []
+    for r in range(rows):
+        for c in range(cols):
+            fine_elements.append(
+                UIElement(
+                    id=f"z{r}_{c}",
+                    label=f"zoom row {r} col {c}",
+                    role="zoom_cell",
+                    x=rx0 + c * cell_w,
+                    y=ry0 + r * cell_h,
+                    w=cell_w,
+                    h=cell_h,
+                )
+            )
+
+    with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        rgb = img.convert("RGB")
+        img_w, img_h = rgb.size
+        sx = img_w / max(1, display_width)
+        sy = img_h / max(1, display_height)
+
+        cx0 = max(0, int(round(rx0 * sx)))
+        cy0 = max(0, int(round(ry0 * sy)))
+        cx1 = min(img_w, max(cx0 + 4, int(round(rx1 * sx))))
+        cy1 = min(img_h, max(cy0 + 4, int(round(ry1 * sy))))
+
+        cropped = rgb.crop((cx0, cy0, cx1, cy1))
+        # Upscale so labels and tiny icons are razor-sharp for the vision model
+        target_w = 640
+        scale = target_w / max(1, cropped.width)
+        target_h = max(160, int(round(cropped.height * scale)))
+        zoomed = cropped.resize((target_w, target_h), Image.Resampling.BICUBIC)
+
+        draw = ImageDraw.Draw(zoomed, "RGBA")
+        font = ImageFont.load_default()
+        zw, zh = zoomed.size
+        step_x = zw / cols
+        step_y = zh / rows
+
+        for r in range(rows):
+            for c in range(cols):
+                x0 = int(round(c * step_x))
+                y0 = int(round(r * step_y))
+                x1 = int(round((c + 1) * step_x))
+                y1 = int(round((r + 1) * step_y))
+                draw.rectangle([x0, y0, x1, y1], outline=(255, 215, 0, 200), width=2)
+                tag = f"z{r}_{c}"
+                tw = len(tag) * 6 + 6
+                th = 14
+                mid_x = (x0 + x1) // 2
+                mid_y = (y0 + y1) // 2
+                draw.rectangle(
+                    [mid_x - tw // 2, mid_y - th // 2, mid_x + tw // 2, mid_y + th // 2],
+                    fill=(0, 0, 0, 195),
+                )
+                draw.text(
+                    (mid_x - tw // 2 + 3, mid_y - th // 2 + 2),
+                    tag,
+                    fill=(255, 255, 0, 255),
+                    font=font,
+                )
+
+        out = io.BytesIO()
+        zoomed.save(out, format="JPEG", quality=jpeg_quality, optimize=False)
+        return out.getvalue(), fine_elements
+
+
 def annotate_frame_jpeg(
     jpeg_bytes: bytes,
     elements: list[UIElement],

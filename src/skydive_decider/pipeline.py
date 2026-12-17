@@ -10,10 +10,15 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from skydive_decider.ax_tree import AXDiffTracker, extract_frontmost_elements
-from skydive_decider.decider import DeciderProtocol, DecisionResult
+from skydive_decider.decider import DeciderProtocol, DecisionResult, extract_typeable_candidates
 from skydive_decider.executor import ActionExecutor, ExecutionResult
 from skydive_decider.mailbox import LatestFrameMailbox
-from skydive_decider.overlay import UIElement, annotate_frame_jpeg, build_grid_elements
+from skydive_decider.overlay import (
+    UIElement,
+    annotate_frame_jpeg,
+    build_grid_elements,
+    build_zoom_crop_and_grid,
+)
 from skydive_decider.state import DirectAction, LiveControlState
 
 
@@ -81,7 +86,8 @@ class RealTimeDecisionPipeline:
         mode: str = "auto",  # "auto" | "ax" | "grid"
         grid_rows: int = 6,
         grid_cols: int = 8,
-        min_confidence: float = 0.25,
+        two_stage_zoom: bool = True,
+        min_confidence: float = 0.15,
         done_threshold: float = 0.85,
         stop_on_done: bool = True,
         save_frames_dir: Path | None = None,
@@ -98,6 +104,7 @@ class RealTimeDecisionPipeline:
         self.mode = mode
         self.grid_rows = grid_rows
         self.grid_cols = grid_cols
+        self.two_stage_zoom = two_stage_zoom
         self.min_confidence = min_confidence
         self.done_threshold = done_threshold
         self.stop_on_done = stop_on_done
@@ -272,7 +279,8 @@ class RealTimeDecisionPipeline:
                         annotated_jpeg
                     )
 
-                # 3. Single-forward-pass decision query
+                # 3. Single-forward-pass decision query (with visually-gated type candidates)
+                type_candidates = extract_typeable_candidates(active_goal)
                 decision: DecisionResult = self.decider.decide(
                     goal=active_goal,
                     jpeg_bytes=annotated_jpeg,
@@ -280,11 +288,18 @@ class RealTimeDecisionPipeline:
                     app_name=app_name,
                     ax_diff=ax_diff,
                     recent_actions=recent_actions,
+                    type_candidates=type_candidates,
+                    is_zoom=False,
                 )
 
-                # 4. Goal-generation fence: drop stale action if user spoke/stopped mid-flight
+                # 4. Goal-generation fence + optional Stage 2 fine zoom for grid picks
                 t_ex0 = time.perf_counter()
                 fenced = self.control_state.is_stale(goal_version)
+                total_api_ms = decision.api_ms
+                final_action = decision.action
+                final_conf = decision.confidence
+                final_top3 = decision.top_k(3)
+
                 if fenced:
                     exec_res = ExecutionResult(
                         False,
@@ -292,7 +307,70 @@ class RealTimeDecisionPipeline:
                         f"Fenced stale action {decision.action} (goal v{goal_version} superseded)",
                     )
                 else:
-                    exec_res = self._dispatch(decision, elements)
+                    elem_map = {e.id: e for e in elements}
+                    coarse_target = elem_map.get(decision.action)
+                    if (
+                        mode_used == "grid"
+                        and self.two_stage_zoom
+                        and coarse_target is not None
+                        and decision.confidence >= self.min_confidence
+                    ):
+                        # Stage 2: grab freshest live frame, zoom into coarse cell with 4x4 fine grid
+                        fresh = self.mailbox.peek()
+                        zoom_src = fresh.jpeg_bytes if fresh is not None else frame.jpeg_bytes
+                        zoom_jpeg, fine_elems = build_zoom_crop_and_grid(
+                            zoom_src, coarse_target, disp_w, disp_h, rows=4, cols=4
+                        )
+                        if self.save_frames_dir is not None:
+                            (
+                                self.save_frames_dir / f"tick_{tick:03d}_zoom_{coarse_target.id}.jpg"
+                            ).write_bytes(zoom_jpeg)
+
+                        zoom_dec = self.decider.decide(
+                            goal=active_goal,
+                            jpeg_bytes=zoom_jpeg,
+                            elements=fine_elems,
+                            app_name=app_name,
+                            ax_diff=f"zoomed into {coarse_target.id}",
+                            recent_actions=recent_actions,
+                            is_zoom=True,
+                        )
+                        total_api_ms += zoom_dec.api_ms
+                        fenced = self.control_state.is_stale(goal_version)
+                        if fenced:
+                            exec_res = ExecutionResult(
+                                False,
+                                "fenced",
+                                f"Fenced stale zoom {coarse_target.id}->{zoom_dec.action}",
+                            )
+                        elif zoom_dec.action == "cancel_zoom" or zoom_dec.confidence < self.min_confidence:
+                            final_action = zoom_dec.action
+                            final_conf = zoom_dec.confidence
+                            final_top3 = zoom_dec.top_k(3)
+                            exec_res = ExecutionResult(
+                                False,
+                                "cancel_zoom",
+                                f"Skipped/cancelled zoom on {coarse_target.id} ({zoom_dec.action}:{zoom_dec.confidence:.2f})",
+                            )
+                        else:
+                            fine_map = {e.id: e for e in fine_elems}
+                            fine_target = fine_map.get(zoom_dec.action)
+                            if fine_target is None:
+                                final_action = zoom_dec.action
+                                final_conf = zoom_dec.confidence
+                                final_top3 = zoom_dec.top_k(3)
+                                exec_res = ExecutionResult(False, "noop", f"Unknown zoom target: {zoom_dec.action}")
+                            else:
+                                final_action = f"{coarse_target.id}->{zoom_dec.action}"
+                                final_conf = zoom_dec.confidence
+                                final_top3 = zoom_dec.top_k(3)
+                                exec_res = self.executor.click(
+                                    fine_target.center_x,
+                                    fine_target.center_y,
+                                    label=f"zoom {final_action}",
+                                )
+                    else:
+                        exec_res = self._dispatch(decision, elements, type_candidates)
                 exec_ms = (time.perf_counter() - t_ex0) * 1000.0
 
                 total_ms = (time.perf_counter() - t_tick_start) * 1000.0
@@ -306,24 +384,24 @@ class RealTimeDecisionPipeline:
                     dropped_total=mb_stats.dropped,
                     ax_ms=ax_ms,
                     overlay_ms=overlay_ms,
-                    api_ms=decision.api_ms,
+                    api_ms=total_api_ms,
                     exec_ms=exec_ms,
                     total_ms=total_ms,
-                    action=decision.action,
-                    confidence=decision.confidence,
+                    action=final_action,
+                    confidence=final_conf,
                     done_prob=decision.done_prob,
                     prompt_tokens=decision.prompt_tokens,
                     completion_tokens=decision.completion_tokens,
                     exec_detail=exec_res.detail,
                     mode_used=mode_used,
                     element_count=len(elements),
-                    top3=decision.top_k(3),
+                    top3=final_top3,
                     goal_version=goal_version,
                     fenced=fenced,
                 )
                 metrics.append(tm)
                 if not fenced:
-                    recent_actions.append(f"{decision.action}({decision.confidence:.2f})")
+                    recent_actions.append(f"{final_action}({final_conf:.2f})")
 
                 if self.log_jsonl_path is not None:
                     with self.log_jsonl_path.open("a", encoding="utf-8") as fh:
@@ -398,6 +476,7 @@ class RealTimeDecisionPipeline:
         self,
         decision: DecisionResult,
         elements: list[UIElement],
+        type_candidates: list[str] | None = None,
     ) -> ExecutionResult:
         if decision.action == "done":
             return ExecutionResult(False, "done", "Goal reported complete")
@@ -409,6 +488,10 @@ class RealTimeDecisionPipeline:
                 "wait",
                 f"Skipped low-confidence {decision.action} ({decision.confidence:.2f} < {self.min_confidence:.2f})",
             )
+        if decision.action == "hotkey_cmd_space":
+            return self.executor.hotkey(["cmd", "space"])
+        if decision.action == "hotkey_cmd_l":
+            return self.executor.hotkey(["cmd", "l"])
         if decision.action == "scroll_down":
             return self.executor.scroll(-5)
         if decision.action == "scroll_up":
@@ -417,6 +500,15 @@ class RealTimeDecisionPipeline:
             return self.executor.hotkey(["enter"])
         if decision.action == "new_tab":
             return self.executor.hotkey(["cmd", "t"])
+        if decision.action.startswith("type_"):
+            try:
+                idx = int(decision.action.split("_", 1)[1])
+            except ValueError:
+                idx = -1
+            cands = type_candidates or []
+            if 0 <= idx < len(cands):
+                return self.executor.type_text(cands[idx], press_enter=True)
+            return ExecutionResult(False, "noop", f"Invalid type candidate: {decision.action}")
 
         elem_map = {e.id: e for e in elements}
         target = elem_map.get(decision.action)

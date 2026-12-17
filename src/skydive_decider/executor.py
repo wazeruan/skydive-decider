@@ -183,7 +183,7 @@ class ActionExecutor:
                     return f"Physical mouse moved ({dist:.0f}px)"
         return None
 
-    def click(self, x: float, y: float, label: str = "") -> ExecutionResult:
+    def click(self, x: float, y: float, label: str = "", *, smooth: bool = True) -> ExecutionResult:
         preempt = self.check_preempted()
         if preempt:
             return ExecutionResult(False, "click", f"Preempted: {preempt}", preempted=True)
@@ -203,16 +203,33 @@ class ActionExecutor:
             kCGMouseButtonLeft,
         )
 
-        pt = (float(x), float(y))
-        move = CGEventCreateMouseEvent(None, kCGEventMouseMoved, pt, kCGMouseButtonLeft)
-        down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft)
-        up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft)
-        CGEventPost(kCGHIDEventTap, move)
-        time.sleep(0.01)
+        target = (float(x), float(y))
+        start = get_mouse_position()
+        if smooth and start is not None:
+            dist = math.hypot(target[0] - start[0], target[1] - start[1])
+            steps = max(4, min(14, int(dist / 65)))
+            for i in range(1, steps + 1):
+                if is_escape_pressed():
+                    return ExecutionResult(False, "click", "Preempted: Escape key pressed", preempted=True)
+                frac = i / steps
+                # Smooth ease-out curve
+                ease = 1.0 - (1.0 - frac) ** 2
+                ix = start[0] + (target[0] - start[0]) * ease
+                iy = start[1] + (target[1] - start[1]) * ease
+                ev_m = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (ix, iy), kCGMouseButtonLeft)
+                CGEventPost(kCGHIDEventTap, ev_m)
+                time.sleep(0.012)
+        else:
+            move = CGEventCreateMouseEvent(None, kCGEventMouseMoved, target, kCGMouseButtonLeft)
+            CGEventPost(kCGHIDEventTap, move)
+            time.sleep(0.01)
+
+        down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, target, kCGMouseButtonLeft)
+        up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, target, kCGMouseButtonLeft)
         CGEventPost(kCGHIDEventTap, down)
-        time.sleep(0.01)
+        time.sleep(0.015)
         CGEventPost(kCGHIDEventTap, up)
-        self._last_injected_pos = pt
+        self._last_injected_pos = target
         return ExecutionResult(True, "click", f"click({int(x)}, {int(y)}) {label}".strip())
 
     def scroll(self, dy: int) -> ExecutionResult:

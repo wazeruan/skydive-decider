@@ -185,6 +185,8 @@ def test_pipeline_fences_stale_action_when_voice_interrupts_mid_flight() -> None
             app_name: str,
             ax_diff: str,
             recent_actions: list[str],
+            type_candidates: list[str] | None = None,
+            is_zoom: bool = False,
         ) -> DecisionResult:
             self.calls += 1
             if self.calls == 1:

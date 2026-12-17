@@ -568,6 +568,7 @@ class VoiceController:
         control_state: LiveControlState,
         voice_client: OpenRouterVoiceClient | None = None,
         speaker: NonBlockingSpeaker | None = None,
+        allow_os_shortcuts: bool = False,
         dedup_window_s: float = 3.0,
         on_command: Callable[[VoiceCommand], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -576,6 +577,7 @@ class VoiceController:
         self.control_state = control_state
         self.voice_client = voice_client
         self.speaker = speaker
+        self.allow_os_shortcuts = allow_os_shortcuts
         self.dedup_window_s = dedup_window_s
         self.on_command = on_command
         self.on_error = on_error
@@ -703,6 +705,22 @@ class VoiceController:
     def _handle_command(self, cmd: VoiceCommand) -> None:
         if cmd.intent == "noop":
             return
+        # In pure-visual Skydive mode, keep everything as a visual goal (no open -a shortcuts)
+        if not self.allow_os_shortcuts and cmd.direct_actions:
+            visual_goal = (
+                cmd.transcript
+                or cmd.goal
+                or " and ".join(f"{a.kind.replace('_', ' ')} {a.arg}" for a in cmd.direct_actions)
+            )
+            cmd = VoiceCommand(
+                intent="set_goal" if cmd.intent == "set_goal" else cmd.intent,
+                goal=visual_goal,
+                transcript=cmd.transcript,
+                reply=cmd.reply or "On it.",
+                voice_ms=cmd.voice_ms,
+                model=cmd.model,
+                direct_actions=(),
+            )
         # Deduplicate repeated identical transcripts inside dedup_window_s
         now = time.monotonic()
         key = (cmd.intent, cmd.goal.lower().strip(), cmd.direct_actions)

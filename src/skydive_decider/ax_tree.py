@@ -15,6 +15,7 @@ from skydive_decider.overlay import UIElement
 INTERACTIVE_ROLES = frozenset(
     {
         "AXButton",
+        "AXDockItem",
         "AXLink",
         "AXTextField",
         "AXTextArea",
@@ -30,6 +31,62 @@ INTERACTIVE_ROLES = frozenset(
         "AXSlider",
     }
 )
+
+
+def _append_dock_elements(
+    found: list[UIElement],
+    seen_boxes: set[tuple[int, int, int, int]],
+    display_width: int,
+    display_height: int,
+    max_elements: int,
+) -> None:
+    """Append macOS Dock app icons so the model can visually click Dock apps directly."""
+    try:
+        from ApplicationServices import (  # type: ignore[import-not-found]
+            AXUIElementCopyAttributeValue,
+            AXUIElementCreateApplication,
+        )
+        from Cocoa import NSRunningApplication  # type: ignore[import-not-found]
+    except Exception:
+        return
+
+    dock_apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.apple.dock")
+    if not dock_apps:
+        return
+    dock_ax = AXUIElementCreateApplication(dock_apps[0].processIdentifier())
+    stack: list[tuple[Any, int]] = [(dock_ax, 0)]
+    while stack and len(found) < max_elements:
+        node, depth = stack.pop()
+        if depth > 4:
+            continue
+        _, role_val = AXUIElementCopyAttributeValue(node, "AXRole", None)
+        role = str(role_val or "")
+        if role == "AXDockItem":
+            rect = _extract_point_and_size(node)
+            if rect is not None:
+                x, y, w, h = rect
+                if w >= 8 and h >= 8 and x + w > 0 and y + h > 0 and x < display_width and y < display_height:
+                    box_key = (int(x // 8), int(y // 8), int(w // 8), int(h // 8))
+                    if box_key not in seen_boxes:
+                        seen_boxes.add(box_key)
+                        _, title = AXUIElementCopyAttributeValue(node, "AXTitle", None)
+                        label = str(title or "").strip()
+                        found.append(
+                            UIElement(
+                                id=f"e{len(found):02d}",
+                                label=f"Dock:{label}" if label else "DockItem",
+                                role="DockItem",
+                                x=max(0.0, x),
+                                y=max(0.0, y),
+                                w=min(w, display_width - max(0.0, x)),
+                                h=min(h, display_height - max(0.0, y)),
+                            )
+                        )
+        if depth < 4:
+            err_c, children = AXUIElementCopyAttributeValue(node, "AXChildren", None)
+            if err_c == 0 and children:
+                for child in reversed(children[:60]):
+                    stack.append((child, depth + 1))
 
 
 def _extract_point_and_size(elem: Any) -> tuple[float, float, float, float] | None:
@@ -143,6 +200,9 @@ def extract_frontmost_elements(
                 # Push reversed so DFS preserves top-to-bottom UI order
                 for child in reversed(children[:60]):
                     stack.append((child, depth + 1))
+
+    if len(found) < max_elements:
+        _append_dock_elements(found, seen_boxes, display_width, display_height, max_elements)
 
     return app_name, found
 
