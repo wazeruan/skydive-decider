@@ -1,0 +1,28 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Native compiled helpers
+native/bin/
+
+# Runtime logs, frames & outputs
+outputs/
+logs/
+*.jpg
+*.jpeg
+*.png
+*.jsonl
+
+# macOS
+.DS_Store
