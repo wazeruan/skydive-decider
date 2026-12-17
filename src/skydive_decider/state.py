@@ -1,15 +1,25 @@
 """Thread-safe shared control state for full-duplex voice/text steering.
 
-Implements Skydive-style goal-generation fencing: whenever the user speaks a
-new command or interrupts mid-action, `goal_version` increments so any in-flight
-decision computed for an older goal is discarded instead of executing stale clicks.
+Implements Skydive-style goal-generation fencing plus a queue of instant OS
+actions (open_app, open_url, type_text, hotkey, scroll) that run before handing
+remaining visual control to the real-time Perplexity Decider loop.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class DirectAction:
+    """Immediate OS action dispatched without waiting for a visual grid click."""
+
+    kind: str  # "open_app" | "open_url" | "type_text" | "hotkey" | "scroll"
+    arg: str
+    extra: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,12 +28,13 @@ class ControlSnapshot:
     goal_version: int
     paused: bool
     stopped: bool
+    has_pending_actions: bool
     last_transcript: str
     updated_at_ms: float
 
 
 class LiveControlState:
-    """Thread-safe live goal, pause/stop flags, and generation fence."""
+    """Thread-safe live goal, direct action queue, pause/stop flags, and generation fence."""
 
     def __init__(self, initial_goal: str = "") -> None:
         self._lock = threading.Lock()
@@ -32,6 +43,7 @@ class LiveControlState:
         self._goal_version = 1 if self._goal else 0
         self._paused = False
         self._stopped = False
+        self._pending_actions: deque[DirectAction] = deque()
         self._last_transcript = initial_goal.strip()
         self._updated_at_ms = time.time() * 1000.0
 
@@ -42,6 +54,7 @@ class LiveControlState:
                 goal_version=self._goal_version,
                 paused=self._paused,
                 stopped=self._stopped,
+                has_pending_actions=bool(self._pending_actions),
                 last_transcript=self._last_transcript,
                 updated_at_ms=self._updated_at_ms,
             )
@@ -59,6 +72,33 @@ class LiveControlState:
             self._updated_at_ms = time.time() * 1000.0
             self._changed.notify_all()
             return self._goal_version
+
+    def enqueue_actions(
+        self,
+        actions: list[DirectAction],
+        *,
+        follow_up_goal: str = "",
+        transcript: str = "",
+    ) -> int:
+        """Queue immediate OS actions, optionally followed by a visual Decider goal."""
+        with self._changed:
+            self._pending_actions.clear()
+            for act in actions:
+                self._pending_actions.append(act)
+            self._goal = follow_up_goal.strip()
+            self._goal_version += 1
+            self._paused = False
+            if transcript:
+                self._last_transcript = transcript.strip()
+            self._updated_at_ms = time.time() * 1000.0
+            self._changed.notify_all()
+            return self._goal_version
+
+    def pop_pending_action(self) -> tuple[DirectAction | None, int]:
+        with self._lock:
+            if not self._pending_actions:
+                return None, self._goal_version
+            return self._pending_actions.popleft(), self._goal_version
 
     def steer(self, instruction: str, *, transcript: str = "") -> int:
         """Append or refine the active goal mid-task and bump the fence version."""
@@ -81,6 +121,7 @@ class LiveControlState:
     def pause(self, *, transcript: str = "") -> int:
         with self._changed:
             self._paused = True
+            self._pending_actions.clear()
             self._goal_version += 1
             if transcript:
                 self._last_transcript = transcript.strip()
@@ -114,6 +155,7 @@ class LiveControlState:
         with self._changed:
             self._stopped = True
             self._paused = True
+            self._pending_actions.clear()
             self._goal_version += 1
             if transcript:
                 self._last_transcript = transcript.strip()
@@ -127,10 +169,12 @@ class LiveControlState:
             return self._stopped or self._paused or self._goal_version != version
 
     def wait_until_active(self, timeout: float | None = 1.0) -> ControlSnapshot:
-        """Wait until there is a non-empty unpaused goal or stop is requested."""
+        """Wait until there is a pending action, an active unpaused goal, or stop."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._changed:
-            while not self._stopped and (self._paused or not self._goal):
+            while not self._stopped and (
+                self._paused or (not self._goal and not self._pending_actions)
+            ):
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
@@ -143,6 +187,7 @@ class LiveControlState:
                 goal_version=self._goal_version,
                 paused=self._paused,
                 stopped=self._stopped,
+                has_pending_actions=bool(self._pending_actions),
                 last_transcript=self._last_transcript,
                 updated_at_ms=self._updated_at_ms,
             )

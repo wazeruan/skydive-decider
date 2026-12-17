@@ -11,18 +11,21 @@ import httpx
 import pytest
 
 from skydive_decider.capture import SyntheticFrameProducer
-from skydive_decider.decider import DecisionResult
-from skydive_decider.executor import ActionExecutor
+from skydive_decider.decider import DecisionResult, MockDeciderClient
+from skydive_decider.executor import ActionExecutor, resolve_app_name, validate_http_url
 from skydive_decider.mailbox import LatestFrameMailbox
 from skydive_decider.overlay import UIElement
 from skydive_decider.pipeline import RealTimeDecisionPipeline
-from skydive_decider.state import LiveControlState
+from skydive_decider.state import DirectAction, LiveControlState
 from skydive_decider.voice import (
     DEFAULT_VOICE_MODEL,
+    NonBlockingSpeaker,
     OpenRouterVoiceClient,
     VoiceCommand,
+    VoiceController,
     apply_voice_command,
     build_voice_payload,
+    parse_direct_os_actions,
     parse_local_transcript,
     parse_voice_response,
 )
@@ -63,7 +66,11 @@ def test_parse_local_transcript_intents() -> None:
     assert steer.intent == "steer"
     new_goal = parse_local_transcript("Open System Settings")
     assert new_goal.intent == "set_goal"
-    assert new_goal.goal == "Open System Settings"
+    assert new_goal.direct_actions == (DirectAction("open_app", "System Settings"),)
+
+    visual_goal = parse_local_transcript("Click the blue Submit button")
+    assert visual_goal.intent == "set_goal"
+    assert visual_goal.goal == "Click the blue Submit button"
 
 
 def test_build_and_parse_openrouter_voice_client() -> None:
@@ -223,3 +230,95 @@ def test_pipeline_fences_stale_action_when_voice_interrupts_mid_flight() -> None
     assert summary.ticks[1].goal_version == 2
     # Tick 1 was fenced so only tick 2 dispatched a click!
     assert len(executed_clicks) == 1
+
+
+def test_parse_direct_os_actions_and_handoff() -> None:
+    acts, follow = parse_direct_os_actions("Open Chrome")
+    assert acts == [DirectAction("open_app", "Google Chrome")]
+    assert follow == ""
+
+    acts2, follow2 = parse_direct_os_actions("Open Chrome and go to YouTube")
+    assert acts2 == [
+        DirectAction("open_app", "Google Chrome"),
+        DirectAction("open_url", "https://www.youtube.com"),
+    ]
+    assert follow2 == ""
+
+    acts3, follow3 = parse_direct_os_actions("Open YouTube and click the first video")
+    assert acts3 == [DirectAction("open_url", "https://www.youtube.com")]
+    assert follow3 == "click the first video"
+
+    acts4, follow4 = parse_direct_os_actions("Search reinforcement learning on YouTube")
+    assert len(acts4) == 1 and acts4[0].kind == "open_url"
+    assert "youtube.com/results?search_query=reinforcement+learning" in acts4[0].arg
+    assert follow4 == ""
+
+    acts5, follow5 = parse_direct_os_actions("Type hello world and press enter")
+    assert acts5 == [
+        DirectAction("type_text", "hello world"),
+        DirectAction("hotkey", "enter"),
+    ]
+    assert follow5 == ""
+
+    acts6, follow6 = parse_direct_os_actions("Click the blue Settings button")
+    assert acts6 == []
+    assert follow6 == "Click the blue Settings button"
+
+
+def test_url_validation_and_app_aliases() -> None:
+    assert resolve_app_name("chrome") == "Google Chrome"
+    assert validate_http_url("youtube.com") == "https://youtube.com"
+    with pytest.raises(ValueError):
+        validate_http_url("file:///etc/passwd")
+    with pytest.raises(ValueError):
+        validate_http_url("javascript:alert(1)")
+
+
+def test_voice_dedup_and_echo_suppression() -> None:
+    st = LiveControlState()
+    received: list[VoiceCommand] = []
+    ctrl = VoiceController(
+        backend="local",
+        control_state=st,
+        dedup_window_s=3.0,
+        on_command=received.append,
+    )
+    cmd = parse_local_transcript("Open YouTube")
+    ctrl._handle_command(cmd)
+    ctrl._handle_command(cmd)  # Duplicate within 3s should be dropped
+    assert len(received) == 1
+
+    spk = NonBlockingSpeaker(enabled=True)
+    spk._last_spoken_norm = "opening httpswwwyoutubecom"
+    spk._last_spoken_mono = time.monotonic()
+    spk._speaking_until_mono = time.monotonic() + 2.0
+    assert spk.is_likely_echo("Open YouTube") is True
+
+
+def test_compound_os_action_then_visual_decider_handoff() -> None:
+    st = LiveControlState()
+    acts, follow = parse_direct_os_actions("Open YouTube and click the blue Settings button")
+    st.enqueue_actions(acts, follow_up_goal=follow, transcript="Open YouTube and click Settings")
+
+    mailbox = LatestFrameMailbox()
+    producer = SyntheticFrameProducer(mailbox, fps=30, width=640, height=360)
+    decider = MockDeciderClient(simulated_api_ms=10.0)
+    executor = ActionExecutor(execute=False)
+
+    pipeline = RealTimeDecisionPipeline(
+        control_state=st,
+        producer=producer,
+        mailbox=mailbox,
+        decider=decider,
+        executor=executor,
+        mode="grid",
+        grid_rows=4,
+        grid_cols=4,
+    )
+    summary = pipeline.run(max_ticks=2)
+    assert summary.ticks_completed == 2
+    assert summary.ticks[0].mode_used == "os_action"
+    assert "open_url('https://www.youtube.com')" in summary.ticks[0].exec_detail
+    assert summary.ticks[1].mode_used == "grid"
+    assert "[dry-run] click(" in summary.ticks[1].exec_detail
+

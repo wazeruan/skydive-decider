@@ -14,7 +14,7 @@ from skydive_decider.decider import DeciderProtocol, DecisionResult
 from skydive_decider.executor import ActionExecutor, ExecutionResult
 from skydive_decider.mailbox import LatestFrameMailbox
 from skydive_decider.overlay import UIElement, annotate_frame_jpeg, build_grid_elements
-from skydive_decider.state import LiveControlState
+from skydive_decider.state import DirectAction, LiveControlState
 
 
 class ProducerProtocol(Protocol):
@@ -134,12 +134,12 @@ class RealTimeDecisionPipeline:
                     stop_reason = "voice_stopped"
                     break
 
-                if snap.paused or not snap.goal:
+                if snap.paused or (not snap.goal and not snap.has_pending_actions):
                     snap = self.control_state.wait_until_active(timeout=idle_timeout_s)
                     if snap.stopped:
                         stop_reason = "voice_stopped"
                         break
-                    if snap.paused or not snap.goal:
+                    if snap.paused or (not snap.goal and not snap.has_pending_actions):
                         stop_reason = "idle_timeout"
                         break
 
@@ -147,6 +147,64 @@ class RealTimeDecisionPipeline:
                 if preempt:
                     stop_reason = f"preempted: {preempt}"
                     break
+
+                # Execute queued instant OS actions first (open_app, open_url, type_text, hotkey)
+                pending_act, act_ver = self.control_state.pop_pending_action()
+                if pending_act is not None:
+                    if act_ver != last_seen_version:
+                        recent_actions.clear()
+                        last_seen_version = act_ver
+                    tick += 1
+                    t_tick_start = time.perf_counter()
+                    exec_res = self._execute_direct_action(pending_act)
+                    exec_ms = (time.perf_counter() - t_tick_start) * 1000.0
+                    mb_stats = self.mailbox.stats()
+                    tm = TickMetrics(
+                        tick=tick,
+                        frame_seq=0,
+                        frame_age_ms=0.0,
+                        frame_kb=0.0,
+                        dropped_total=mb_stats.dropped,
+                        ax_ms=0.0,
+                        overlay_ms=0.0,
+                        api_ms=0.0,
+                        exec_ms=exec_ms,
+                        total_ms=exec_ms,
+                        action=pending_act.kind,
+                        confidence=1.0,
+                        done_prob=0.0,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        exec_detail=exec_res.detail,
+                        mode_used="os_action",
+                        element_count=0,
+                        top3=[(pending_act.kind, 1.0)],
+                        goal_version=act_ver,
+                        fenced=False,
+                    )
+                    metrics.append(tm)
+                    recent_actions.append(f"{pending_act.kind}({pending_act.arg[:30]})")
+                    if self.log_jsonl_path is not None:
+                        with self.log_jsonl_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(asdict(tm)) + "\n")
+                    if self.on_tick is not None:
+                        self.on_tick(tm)
+                    if exec_res.preempted:
+                        stop_reason = exec_res.detail
+                        break
+                    after_snap = self.control_state.snapshot()
+                    if (
+                        self.executor.execute
+                        and pending_act.kind in {"open_app", "open_url"}
+                        and (after_snap.goal or after_snap.has_pending_actions)
+                    ):
+                        # Brief settle wait so the launched window/page renders before visual tick
+                        time.sleep(0.8)
+                    if not after_snap.goal and not after_snap.has_pending_actions:
+                        if self.stop_on_done:
+                            stop_reason = f"direct_action_complete ({pending_act.kind})"
+                            break
+                    continue
 
                 # Reset action history when the user speaks a brand-new goal
                 if snap.goal_version != last_seen_version:
@@ -296,7 +354,7 @@ class RealTimeDecisionPipeline:
         elapsed_s = max(1e-6, time.perf_counter() - t_run_start)
         mb_final = self.mailbox.stats()
 
-        api_vals = [m.api_ms for m in metrics]
+        api_vals = [m.api_ms for m in metrics if m.mode_used != "os_action"]
         p50_api = statistics.median(api_vals) if api_vals else 0.0
         p95_api = (
             sorted(api_vals)[min(len(api_vals) - 1, int(len(api_vals) * 0.95))]
@@ -304,6 +362,7 @@ class RealTimeDecisionPipeline:
             else 0.0
         )
 
+        visual_metrics = [m for m in metrics if m.mode_used != "os_action"]
         return PipelineSummary(
             ticks_completed=len(metrics),
             elapsed_s=elapsed_s,
@@ -312,8 +371,8 @@ class RealTimeDecisionPipeline:
             frames_received=mb_final.received,
             frames_dropped=mb_final.dropped,
             fenced_ticks=sum(1 for m in metrics if m.fenced),
-            avg_frame_age_ms=statistics.mean(m.frame_age_ms for m in metrics) if metrics else 0.0,
-            avg_overlay_ms=statistics.mean(m.overlay_ms for m in metrics) if metrics else 0.0,
+            avg_frame_age_ms=statistics.mean(m.frame_age_ms for m in visual_metrics) if visual_metrics else 0.0,
+            avg_overlay_ms=statistics.mean(m.overlay_ms for m in visual_metrics) if visual_metrics else 0.0,
             avg_api_ms=statistics.mean(api_vals) if api_vals else 0.0,
             p50_api_ms=p50_api,
             p95_api_ms=p95_api,
@@ -321,6 +380,19 @@ class RealTimeDecisionPipeline:
             stop_reason=stop_reason,
             ticks=metrics,
         )
+
+    def _execute_direct_action(self, act: DirectAction) -> ExecutionResult:
+        if act.kind == "open_app":
+            return self.executor.open_app(act.arg)
+        if act.kind == "open_url":
+            return self.executor.open_url(act.arg)
+        if act.kind == "type_text":
+            return self.executor.type_text(act.arg, press_enter=(act.extra == "enter"))
+        if act.kind == "hotkey":
+            return self.executor.hotkey([k.strip() for k in act.arg.split("+") if k.strip()])
+        if act.kind == "scroll":
+            return self.executor.scroll(-5 if act.arg == "down" else 5)
+        return ExecutionResult(False, act.kind, f"Unknown direct action: {act.kind}")
 
     def _dispatch(
         self,
@@ -341,6 +413,10 @@ class RealTimeDecisionPipeline:
             return self.executor.scroll(-5)
         if decision.action == "scroll_up":
             return self.executor.scroll(5)
+        if decision.action == "press_enter":
+            return self.executor.hotkey(["enter"])
+        if decision.action == "new_tab":
+            return self.executor.hotkey(["cmd", "t"])
 
         elem_map = {e.id: e for e in elements}
         target = elem_map.get(decision.action)

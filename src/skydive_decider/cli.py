@@ -11,6 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from skydive_decider.ax_tree import extract_frontmost_elements
@@ -31,6 +32,7 @@ from skydive_decider.voice import (
     VoiceCommand,
     VoiceController,
     apply_voice_command,
+    parse_direct_os_actions,
     synthesize_test_wav,
 )
 
@@ -120,13 +122,25 @@ def _cmd_probe_capture(args: argparse.Namespace) -> int:
 
 def _print_voice_cmd(cmd: VoiceCommand) -> None:
     ms_str = f" ({cmd.voice_ms:.0f}ms)" if cmd.voice_ms > 0 else ""
+    acts_str = (
+        " actions=[" + ", ".join(f"{a.kind}({a.arg})" for a in cmd.direct_actions) + "]"
+        if cmd.direct_actions
+        else ""
+    )
     console.print(
         f"[magenta][VOICE {cmd.intent}]{ms_str}[/magenta] "
-        f"heard='{cmd.transcript}' -> goal='{cmd.goal}'"
+        f"heard='{cmd.transcript}'{acts_str} -> goal='{cmd.goal}'"
     )
 
 
 def _print_tick(tm: TickMetrics) -> None:
+    detail = rich_escape(tm.exec_detail)
+    if tm.mode_used == "os_action":
+        console.print(
+            f"[cyan]tick {tm.tick:02d}[/cyan] (v{tm.goal_version}) "
+            f"[bold blue][OS][/bold blue] {detail} ({tm.exec_ms:.1f}ms)"
+        )
+        return
     top_str = ", ".join(f"{k}:{v:.2f}" for k, v in tm.top3)
     fence_tag = " [yellow][FENCED][/yellow]" if tm.fenced else ""
     console.print(
@@ -135,7 +149,7 @@ def _print_tick(tm: TickMetrics) -> None:
         f"size={tm.frame_kb:5.1f}KB | "
         f"ov={tm.overlay_ms:4.1f}ms api={tm.api_ms:6.1f}ms tot={tm.total_ms:6.1f}ms | "
         f"[green]{tm.action}[/green] ({tm.confidence:.2f}) p_done={tm.done_prob:.2f} | "
-        f"{top_str}{fence_tag}"
+        f"{detail} | {top_str}{fence_tag}"
     )
 
 
@@ -177,7 +191,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         decider = OpenRouterDeciderClient(api_key=api_key, model=model)
         console.print(f"[bold]Decision model:[/bold] {model} via OpenRouter Decisions API")
 
-    control_state = LiveControlState(initial_goal=args.goal or "")
+    control_state = LiveControlState()
+    if args.goal:
+        init_acts, follow_up = parse_direct_os_actions(args.goal)
+        if init_acts:
+            control_state.enqueue_actions(init_acts, follow_up_goal=follow_up, transcript=args.goal)
+        else:
+            control_state.set_goal(args.goal, transcript=args.goal)
     speaker = NonBlockingSpeaker(enabled=args.speak)
 
     voice_client: OpenRouterVoiceClient | None = None

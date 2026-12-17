@@ -72,9 +72,11 @@ def build_decision_payload(
         "wait": "Do nothing this tick because the UI is loading or transitioning.",
         "scroll_down": "Scroll downward on the active window to reveal lower content.",
         "scroll_up": "Scroll upward on the active window to reveal higher content.",
+        "press_enter": "Press the Enter/Return key to submit a focused input or search box.",
+        "new_tab": "Open a new browser tab with Cmd+T.",
         "done": "Stop because the user's goal is already fully accomplished on screen.",
     }
-    for elem in elements[:250]:
+    for elem in elements[:248]:
         criteria[elem.id] = f"Click {elem.description()} marked [{elem.id}] in the screenshot"
 
     history_str = ", ".join(recent_actions[-6:]) if recent_actions else "none"
